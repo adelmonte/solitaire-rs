@@ -95,8 +95,8 @@ impl Settings {
 
     /// Our own rc file; on first run, seed it from KPat's kpatrc so the
     /// chosen deck, background and card size carry over.
-    pub fn load() -> Settings {
-        let mut s = Settings {
+    pub fn defaults() -> Settings {
+        Settings {
             deck: "svg-oxygen-air".into(),
             theme: "greenblaze".into(),
             card_width: 0,
@@ -106,7 +106,11 @@ impl Settings {
             status_bar: true,
             win_w: 0,
             win_h: 0,
-        };
+        }
+    }
+
+    pub fn load() -> Settings {
+        let mut s = Self::defaults();
         let ini = read_ini(&Self::path()).or_else(|| read_ini(&config_dir().join("kpatrc")));
         let Some(ini) = ini else { return s };
         let b = |k: &str, d: bool| get(&ini, GENERAL, k).map_or(d, |v| v == "true" || v == "1");

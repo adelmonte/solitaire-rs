@@ -6,6 +6,8 @@ no XWayland. It doesn't load any shared libraries either: no Qt, no KDE Framewor
 libwayland, no libxkbcommon, no libc.so. The Wayland protocol, keyboard layouts (XKB) and SVG
 rendering are all pure Rust inside the binary.
 
+![A game of Klondike in progress: two cards on the foundations, a long run in the first column and a card on the waste](demo.png)
+
 ## The game
 
 - Klondike rules as [KPatience](https://apps.kde.org/kpat/) plays them: draw 1 / draw 3, unlimited redeals, taking cards

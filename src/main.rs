@@ -39,6 +39,8 @@ const TIME_BETWEEN_MOVES: f32 = 250.0;
 // stock one after another.
 const DURATION_TURN: f32 = 380.0;
 const DRAW_STAGGER: f32 = 110.0;
+const RENDER_DEAL: u32 = 1;
+const RENDER_MOVES: usize = 35;
 const DOUBLE_CLICK_MS: u32 = 400;
 const SOLVER_LIMIT: u64 = 400_000;
 const FRAME_MS: f32 = 1000.0 / 60.0;
@@ -83,7 +85,7 @@ struct Drawn {
 }
 
 struct App {
-    win: Window,
+    win: Option<Window>,
     set: Settings,
     decks: Vec<Entry>,
     themes: Vec<Entry>,
@@ -156,7 +158,7 @@ impl App {
         } else {
             0
         };
-        Rect::new(0, 0, self.win.w, (self.win.h - sb).max(1))
+        Rect::new(0, 0, self.fb.w, (self.fb.h - sb).max(1))
     }
 
     fn draw_n(&self) -> usize {
@@ -303,7 +305,9 @@ impl App {
         } else {
             "Draw 3"
         };
-        let _ = self.win.set_title(&format!("Klondike ({mode}) - Solitaire"));
+        if let Some(win) = &self.win {
+            let _ = win.set_title(&format!("Klondike ({mode}) - Solitaire"));
+        }
     }
 
     fn set_status(&mut self, s: String) {
@@ -319,8 +323,8 @@ impl App {
             self.invalidate(Rect::new(
                 0,
                 v.bottom(),
-                self.win.w,
-                self.win.h - v.bottom(),
+                self.fb.w,
+                self.fb.h - v.bottom(),
             ));
         }
     }
@@ -967,7 +971,9 @@ impl App {
                 self.set_card_width(w);
             }
             Cmd::Fullscreen => {
-                let _ = self.win.toggle_fullscreen();
+                if let Some(win) = &mut self.win {
+                    let _ = win.toggle_fullscreen();
+                }
             }
             Cmd::Help => {
                 let lines = [
@@ -1307,8 +1313,10 @@ impl App {
     }
 
     fn on_resize(&mut self) {
-        self.fb = Image::new(self.win.w, self.win.h);
-        self.ui = self.win.dpi_scale;
+        let Some(win) = &self.win else { return };
+        let (w, h, ui, fullscreen) = (win.w, win.h, win.dpi_scale, win.fullscreen);
+        self.fb = Image::new(w, h);
+        self.ui = ui;
         self.close_menu();
         self.bg_resized();
         self.snap();
@@ -1318,9 +1326,9 @@ impl App {
             self.rain = None;
             self.rain_dismissed = true;
         }
-        if !self.win.fullscreen {
-            self.set.win_w = self.win.w;
-            self.set.win_h = self.win.h;
+        if !fullscreen {
+            self.set.win_w = w;
+            self.set.win_h = h;
         }
     }
 
@@ -1400,7 +1408,7 @@ impl App {
             self.compose_board(dirty);
         }
         if self.set.status_bar {
-            let sb = Rect::new(0, v.bottom(), self.win.w, self.win.h - v.bottom());
+            let sb = Rect::new(0, v.bottom(), self.fb.w, self.fb.h - v.bottom());
             if !sb.intersect(&dirty).is_empty() {
                 let right = format!("Deal {}   Moves {}", self.deal, self.hist.undo.len());
                 ui::status_bar(&mut self.fb, sb, self.ui, &self.status, &right, dirty);
@@ -1412,7 +1420,9 @@ impl App {
         if let Some((_, d)) = &self.dialog {
             d.draw(&mut self.fb, self.ui, v, dirty);
         }
-        if let Err(e) = self.win.present(&self.fb, dirty) {
+        if let Some(win) = &mut self.win
+            && let Err(e) = win.present(&self.fb, dirty)
+        {
             eprintln!("solitaire-rs: present failed: {e}");
             self.quit = true;
         }
@@ -1512,7 +1522,7 @@ impl App {
         if busy {
             // Animation runs off the compositor's frame callbacks; the
             // timer only covers frames that had nothing to show.
-            return if self.win.frame_pending() {
+            return if self.win.as_ref().is_some_and(|w| w.frame_pending()) {
                 100
             } else {
                 FRAME_MS as i32
@@ -1546,6 +1556,126 @@ fn usage() -> ! {
     std::process::exit(0)
 }
 
+impl App {
+    fn new(mut set: Settings, win: Option<Window>, w: i32, h: i32, ui: i32) -> App {
+        let decks = assets::find_decks();
+        let themes = assets::find_themes();
+        // Requested deck/theme, falling back to built-ins if they won't load.
+        let mut deck_err = None;
+        let deck = find_index(&decks, &set.deck)
+            .and_then(|i| Deck::load(&decks[i]).map_err(|e| deck_err = Some(e)).ok())
+            .unwrap_or_else(|| {
+                set.deck = assets::BUILTIN.into();
+                Deck::load(&decks[find_index(&decks, assets::BUILTIN).unwrap()]).expect("built-in deck")
+            });
+        let theme = find_index(&themes, &set.theme)
+            .and_then(|i| Theme::load(&themes[i]).ok())
+            .or_else(|| find_index(&themes, "greenblaze").and_then(|i| Theme::load(&themes[i]).ok()))
+            .unwrap_or_else(|| {
+                Theme::load(&themes[find_index(&themes, assets::BUILTIN).unwrap()])
+                    .expect("built-in theme")
+            });
+
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let mut app = App {
+            fb: Image::new(w, h),
+            win,
+            set,
+            decks,
+            themes,
+            deck,
+            theme,
+            cards: Vec::new(),
+            cw: 0,
+            ch: 0,
+            pile_img: None,
+            pile_sel: None,
+            bg: Image::default(),
+            bg_due: None,
+            bg_gen: 0,
+            bg_tx,
+            bg_rx,
+            ui,
+            st: State::default(),
+            deal: 1,
+            hist: History::new(),
+            sprites: [Sprite::default(); 52],
+            lay: Layout::default(),
+            drag: None,
+            stock_press: false,
+            peek: None,
+            hl: 0,
+            hl_pile: None,
+            solver: Worker::new(),
+            generation: 0,
+            verdict: None,
+            need_solve: false,
+            hint_queued: false,
+            status: String::new(),
+            auto: Auto::Idle,
+            next_step: Instant::now(),
+            drop_speed: 1.0,
+            demo_draws: 0,
+            won: false,
+            rain: None,
+            rain_dismissed: false,
+            rain_regrab: None,
+            last_frame: Instant::now(),
+            menu: None,
+            dialog: None,
+            dirty: Rect::default(),
+            drawn: [Drawn::default(); 52],
+            last_press: (0, -100, -100),
+            mouse: (0, 0),
+            rng: Rng::new(),
+            quit: false,
+        };
+        // Match the theme setting to what actually loaded.
+        if find_index(&app.themes, &app.set.theme).is_none() {
+            app.set.theme = if find_index(&app.themes, "greenblaze").is_some() {
+                "greenblaze".into()
+            } else {
+                assets::BUILTIN.into()
+            };
+        }
+        if let Some(e) = deck_err {
+            app.status = format!("Card deck failed to load ({e}); using the built-in deck.");
+        }
+
+        app.cw = app.card_width_for_view();
+        app.render_cards();
+        app.render_bg_now();
+        let v = app.view();
+        app.lay = Layout::new(v.w, v.h, app.cw, app.ch);
+        app
+    }
+}
+
+/// Plays the opening of a demo game offscreen and saves the board as a PNG.
+fn render_png(out: &str) {
+    let mut set = Settings::defaults();
+    set.solver = false;
+    let mut app = App::new(set, None, 1100, 800, 1);
+    app.start_new(RENDER_DEAL);
+    app.start_demo();
+    for _ in 0..RENDER_MOVES {
+        app.step();
+        app.snap();
+    }
+    app.stop_auto();
+    app.render();
+    let mut rgba = Vec::with_capacity(app.fb.px.len() * 4);
+    for p in &app.fb.px {
+        rgba.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8, 0xff]);
+    }
+    let size = resvg::tiny_skia::IntSize::from_wh(app.fb.w as u32, app.fb.h as u32).unwrap();
+    let pix = resvg::tiny_skia::Pixmap::from_vec(rgba, size).unwrap();
+    if let Err(e) = pix.save_png(out) {
+        eprintln!("solitaire-rs: {out}: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn main() {
     let mut set = Settings::load();
     let mut deal = None;
@@ -1558,6 +1688,7 @@ fn main() {
                     .and_then(|n| n.parse::<u32>().ok())
                     .filter(|&n| n >= 1 && n <= i32::MAX as u32)
             }
+            "--render" => return render_png(&args.next().unwrap_or_else(|| usage())),
             "--draw1" => set.draw_one = true,
             "--draw3" => set.draw_one = false,
             "--version" | "-V" => {
@@ -1567,24 +1698,6 @@ fn main() {
             _ => usage(),
         }
     }
-
-    let decks = assets::find_decks();
-    let themes = assets::find_themes();
-    // Requested deck/theme, falling back to built-ins if they won't load.
-    let mut deck_err = None;
-    let deck = find_index(&decks, &set.deck)
-        .and_then(|i| Deck::load(&decks[i]).map_err(|e| deck_err = Some(e)).ok())
-        .unwrap_or_else(|| {
-            set.deck = assets::BUILTIN.into();
-            Deck::load(&decks[find_index(&decks, assets::BUILTIN).unwrap()]).expect("built-in deck")
-        });
-    let theme = find_index(&themes, &set.theme)
-        .and_then(|i| Theme::load(&themes[i]).ok())
-        .or_else(|| find_index(&themes, "greenblaze").and_then(|i| Theme::load(&themes[i]).ok()))
-        .unwrap_or_else(|| {
-            Theme::load(&themes[find_index(&themes, assets::BUILTIN).unwrap()])
-                .expect("built-in theme")
-        });
 
     let (w, h) = if set.win_w > 0 && set.win_h > 0 {
         (set.win_w, set.win_h)
@@ -1598,84 +1711,14 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let (bg_tx, bg_rx) = mpsc::channel();
-    let ui_scale = win.dpi_scale;
-    let mut app = App {
-        fb: Image::new(win.w, win.h),
-        win,
-        set,
-        decks,
-        themes,
-        deck,
-        theme,
-        cards: Vec::new(),
-        cw: 0,
-        ch: 0,
-        pile_img: None,
-        pile_sel: None,
-        bg: Image::default(),
-        bg_due: None,
-        bg_gen: 0,
-        bg_tx,
-        bg_rx,
-        ui: ui_scale,
-        st: State::default(),
-        deal: 1,
-        hist: History::new(),
-        sprites: [Sprite::default(); 52],
-        lay: Layout::default(),
-        drag: None,
-        stock_press: false,
-        peek: None,
-        hl: 0,
-        hl_pile: None,
-        solver: Worker::new(),
-        generation: 0,
-        verdict: None,
-        need_solve: false,
-        hint_queued: false,
-        status: String::new(),
-        auto: Auto::Idle,
-        next_step: Instant::now(),
-        drop_speed: 1.0,
-        demo_draws: 0,
-        won: false,
-        rain: None,
-        rain_dismissed: false,
-        rain_regrab: None,
-        last_frame: Instant::now(),
-        menu: None,
-        dialog: None,
-        dirty: Rect::default(),
-        drawn: [Drawn::default(); 52],
-        last_press: (0, -100, -100),
-        mouse: (0, 0),
-        rng: Rng::new(),
-        quit: false,
-    };
-    // Match the theme setting to what actually loaded.
-    if find_index(&app.themes, &app.set.theme).is_none() {
-        app.set.theme = if find_index(&app.themes, "greenblaze").is_some() {
-            "greenblaze".into()
-        } else {
-            assets::BUILTIN.into()
-        };
-    }
-    if let Some(e) = deck_err {
-        app.status = format!("Card deck failed to load ({e}); using the built-in deck.");
-    }
-
-    app.cw = app.card_width_for_view();
-    app.render_cards();
-    app.render_bg_now();
-    let v = app.view();
-    app.lay = Layout::new(v.w, v.h, app.cw, app.ch);
+    let (w, h, ui) = (win.w, win.h, win.dpi_scale);
+    let mut app = App::new(set, Some(win), w, h, ui);
     let d = deal.unwrap_or_else(|| 1 + app.rng.below(i32::MAX as u64 - 1) as u32);
     app.start_new(d);
 
     while !app.quit {
         loop {
-            match app.win.poll() {
+            match app.win.as_mut().unwrap().poll() {
                 Ok(Some(ev)) => match ev {
                     Ev::Expose => app.invalidate_all(),
                     Ev::Resize => app.on_resize(),
@@ -1704,16 +1747,17 @@ fn main() {
             break;
         }
         app.tick();
-        if !app.win.frame_pending() {
+        if !app.win.as_ref().unwrap().frame_pending() {
             app.render();
         }
         let t = app.timeout_ms();
-        app.win.wait(t);
+        app.win.as_mut().unwrap().wait(t);
     }
     app.solver.stop();
-    if !app.win.fullscreen {
-        app.set.win_w = app.win.w;
-        app.set.win_h = app.win.h;
+    let win = app.win.as_ref().unwrap();
+    if !win.fullscreen {
+        app.set.win_w = win.w;
+        app.set.win_h = win.h;
     }
     app.set.save();
 }
